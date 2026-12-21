@@ -1,0 +1,41 @@
+{
+  "audit": {
+    "initial_rows": 100000,
+    "cleaned_rows": 100000,
+    "missing_values_found": 0,
+    "missing_by_column": {},
+    "duplicates_removed": 0,
+    "negative_amounts_removed": 0
+  },
+  "total_transactions": 100000,
+  "safe_count": 99800,
+  "fraud_count": 200,
+  "fraud_rate_pct": 0.2,
+  "imbalance_ratio": "1 : 499.0",
+  "naive_accuracy_pct": 99.8,
+  "amount_stats": {
+    "safe_mean": 86.74,
+    "safe_median": 34.65,
+    "safe_max": 8485.98,
+    "fraud_mean": 260.23,
+    "fraud_median": 90.73,
+    "fraud_max": 2500.0
+  },
+  "time_range_hours": 48.0,
+  "top_correlated_features": {
+    "V14": 0.1537,
+    "V17": 0.1269,
+    "V12": 0.1205,
+    "V10": 0.1012,
+    "V16": 0.0991,
+    "V11": 0.0827,
+    "V7": 0.0796,
+    "V3": 0.075
+  },
+  "plots_saved": [
+    "models\\plots\\01_class_imbalance.png",
+    "models\\plots\\02_amount_distribution.png",
+    "models\\plots\\03_time_distribution.png",
+    "models\\plots\\04_feature_correlations.png"
+  ]
+}
