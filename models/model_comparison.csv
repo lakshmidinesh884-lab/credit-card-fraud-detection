@@ -1,0 +1,4 @@
+model,precision,recall,f1_score,roc_auc,pr_auc,tn,fp,fn,tp,avg_latency_ms,threshold,train_time_sec,f1_at_050
+XGBoost,0.8205,0.8,0.8101,0.9728,0.8387,19953,7,8,32,0.0012,0.77,7.34,0.8148
+Logistic Regression,0.7174,0.825,0.7674,0.9688,0.8374,19947,13,7,33,0.0005,0.95,0.97,0.3825
+Random Forest,0.7949,0.775,0.7848,0.9906,0.8188,19952,8,9,31,0.0089,0.454,58.84,0.7848
