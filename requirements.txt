@@ -1,0 +1,24 @@
+# Core data & scientific computing
+numpy>=2.0.0,<3.0.0
+pandas>=2.2.0,<3.2.0
+scipy>=1.14.0
+
+# Machine learning & imbalanced learning
+scikit-learn>=1.5.0
+xgboost>=2.1.0
+imbalanced-learn>=0.12.0
+joblib>=1.4.0
+
+# Visualization
+matplotlib>=3.9.0
+seaborn>=0.13.2
+plotly>=5.24.0
+
+# API serving
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.8.0
+
+# Dashboard & HTTP client
+streamlit>=1.39.0
+requests>=2.32.0

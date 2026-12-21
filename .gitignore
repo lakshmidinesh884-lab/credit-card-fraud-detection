@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+
+# Large raw datasets (generated or downloaded from Kaggle)
+data/*.csv
+data/live_transactions.jsonl
+
+# Models & temporary files
+*.log
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
