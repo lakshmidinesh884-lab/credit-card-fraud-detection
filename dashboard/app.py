@@ -17,8 +17,14 @@ from __future__ import annotations
 
 import json
 import sys
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
+import joblib
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -31,11 +37,23 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import (
+    BEST_MODEL_PATH,
     DEFAULT_API_URL,
+    DEFAULT_DECISION_THRESHOLD,
+    FEATURE_COLUMNS,
     LIVE_LOG_PATH,
+    MAX_LIVE_TRANSACTIONS_BUFFER,
     MODEL_COMPARISON_PATH,
     MODEL_METADATA_PATH,
+    PCA_FEATURES,
     PLOTS_DIR,
+    SCALED_COLUMNS,
+)
+from src.data_generator import (
+    _FRAUD_SHIFT,
+    _PCA_STDS,
+    _sample_amounts,
+    _sample_diurnal_time,
 )
 
 # Palette constants
@@ -96,6 +114,11 @@ st.markdown(
         color: #fca5a5;
         border: 1px solid rgba(239, 68, 68, 0.45);
     }
+    .pill-demo {
+        background: rgba(59, 130, 246, 0.18);
+        color: #93c5fd;
+        border: 1px solid rgba(59, 130, 246, 0.45);
+    }
     .fraud-banner {
         background: linear-gradient(90deg, rgba(185, 28, 28, 0.94), rgba(220, 38, 38, 0.88));
         border: 1px solid #fca5a5;
@@ -146,7 +169,7 @@ st.markdown(
 def fetch_api_status(api_url: str) -> dict | None:
     """Ping FastAPI `/health` endpoint."""
     try:
-        resp = requests.get(f"{api_url.rstrip('/')}/health", timeout=2)
+        resp = requests.get(f"{api_url.rstrip('/')}/health", timeout=1.5)
         if resp.status_code == 200:
             return resp.json()
     except requests.RequestException:
@@ -154,52 +177,267 @@ def fetch_api_status(api_url: str) -> dict | None:
     return None
 
 
-def fetch_live_data(api_url: str, limit: int) -> tuple[list[dict], dict | None, str]:
-    """Fetch recent transactions and KPIs from FastAPI (fallback to JSONL log)."""
+def _classify_risk(probability: float, threshold: float) -> str:
+    """Map fraud probability to a human-readable risk tier."""
+    if probability >= max(0.85, threshold):
+        return "Critical"
+    if probability >= threshold:
+        return "High"
+    if probability >= threshold * 0.5:
+        return "Medium"
+    return "Low"
+
+
+def _summarize_records(records: list[dict]) -> dict[str, Any]:
+    """Compute live KPI aggregates from a list of scored transaction dicts."""
+    total = len(records)
+    fraud_recs = [r for r in records if r.get("is_fraud")]
+    fraud_count = len(fraud_recs)
+    saved = sum(float(r.get("amount", 0.0)) for r in fraud_recs)
+    return {
+        "total_transactions": total,
+        "fraud_count": fraud_count,
+        "safe_count": max(total - fraud_count, 0),
+        "fraud_rate_pct": round((fraud_count / total) * 100.0, 2) if total else 0.0,
+        "money_saved": round(saved, 2),
+        "avg_fraud_probability": round(
+            sum(float(r.get("fraud_probability", 0.0)) for r in records) / total, 4
+        )
+        if total
+        else 0.0,
+        "avg_latency_ms": round(
+            sum(float(r.get("latency_ms", 0.0)) for r in records) / total, 2
+        )
+        if total
+        else 0.0,
+        "latest_fraud": fraud_recs[-1] if fraud_recs else None,
+        "model_name": records[-1].get("model_name", "unknown") if total else "XGBoost",
+        "threshold": float(records[-1].get("threshold", DEFAULT_DECISION_THRESHOLD))
+        if total
+        else DEFAULT_DECISION_THRESHOLD,
+    }
+
+
+def _sample_single_tx_features(
+    rng: np.random.Generator, is_fraud: bool
+) -> tuple[pd.DataFrame, float]:
+    """Generate one synthetic 30-feature transaction matching Kaggle creditcard.csv."""
+    if not is_fraud:
+        v = rng.normal(loc=0.0, scale=_PCA_STDS)
+        if rng.random() < 0.0007:
+            for feat, shift in _FRAUD_SHIFT.items():
+                v[PCA_FEATURES.index(feat)] += shift * rng.uniform(0.35, 0.90)
+    else:
+        v = rng.normal(loc=0.0, scale=_PCA_STDS * 1.15)
+        archetype = int(rng.choice([0, 1, 2], p=[0.60, 0.28, 0.12]))
+        for feat, shift in _FRAUD_SHIFT.items():
+            strength = (
+                rng.uniform(0.80, 1.35)
+                if archetype == 0
+                else (rng.uniform(0.45, 0.90) if archetype == 1 else rng.uniform(0.15, 0.40))
+            )
+            v[PCA_FEATURES.index(feat)] += shift * strength
+        if archetype == 1:
+            v[PCA_FEATURES.index("V14")] -= 0.9 * abs(v[PCA_FEATURES.index("V10")])
+            if v[PCA_FEATURES.index("V11")] > 0:
+                v[PCA_FEATURES.index("V12")] -= 0.6
+
+    tx_time = float(np.round(_sample_diurnal_time(rng, 1, is_fraud=is_fraud)[0], 0))
+    tx_amount = float(_sample_amounts(rng, 1, is_fraud=is_fraud)[0])
+
+    row: dict[str, float] = {"Time": tx_time}
+    for i, col in enumerate(PCA_FEATURES):
+        row[col] = float(round(float(v[i]), 6))
+    row["Amount"] = tx_amount
+    return pd.DataFrame([row], columns=FEATURE_COLUMNS), tx_amount
+
+
+def _build_fallback_demo_model() -> tuple[Any, dict[str, Any]]:
+    """Train a lightweight in-memory XGBoost model if unpickling fails in cloud."""
+    from sklearn.compose import ColumnTransformer
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import RobustScaler
+    from xgboost import XGBClassifier
+
+    rng = np.random.default_rng(42)
+    n_safe, n_fraud = 6000, 120
+    v_safe = rng.normal(0.0, _PCA_STDS, size=(n_safe, len(PCA_FEATURES)))
+    v_fraud = rng.normal(0.0, _PCA_STDS * 1.15, size=(n_fraud, len(PCA_FEATURES)))
+    for feat, shift in _FRAUD_SHIFT.items():
+        idx = PCA_FEATURES.index(feat)
+        v_fraud[:, idx] += shift * rng.uniform(0.6, 1.3, size=n_fraud)
+
+    X_safe = pd.DataFrame(v_safe, columns=PCA_FEATURES)
+    X_safe.insert(0, "Time", _sample_diurnal_time(rng, n_safe, is_fraud=False))
+    X_safe["Amount"] = _sample_amounts(rng, n_safe, is_fraud=False)
+
+    X_fraud = pd.DataFrame(v_fraud, columns=PCA_FEATURES)
+    X_fraud.insert(0, "Time", _sample_diurnal_time(rng, n_fraud, is_fraud=True))
+    X_fraud["Amount"] = _sample_amounts(rng, n_fraud, is_fraud=True)
+
+    X = pd.concat([X_safe, X_fraud], ignore_index=True)[FEATURE_COLUMNS]
+    y = np.array([0] * n_safe + [1] * n_fraud)
+
+    pre = ColumnTransformer(
+        transformers=[("scaler", RobustScaler(), SCALED_COLUMNS)],
+        remainder="passthrough",
+        verbose_feature_names_out=False,
+    )
+    clf = XGBClassifier(
+        n_estimators=100,
+        max_depth=4,
+        learning_rate=0.08,
+        scale_pos_weight=10.0,
+        tree_method="hist",
+        random_state=42,
+    )
+    pipe = Pipeline([("preprocessor", pre), ("classifier", clf)])
+    pipe.fit(X, y)
+    return pipe, {
+        "best_model": "XGBoost (cloud fallback)",
+        "decision_threshold": 0.65,
+    }
+
+
+@st.cache_resource(show_spinner=False)
+def load_demo_model() -> tuple[Any, dict[str, Any]]:
+    """Load saved best_model.joblib (or build an in-memory fallback on version skew)."""
+    meta: dict[str, Any] = {}
+    if MODEL_METADATA_PATH.exists():
+        try:
+            meta = json.loads(MODEL_METADATA_PATH.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            meta = {}
+
+    if BEST_MODEL_PATH.exists():
+        try:
+            model = joblib.load(BEST_MODEL_PATH)
+            if "best_model" not in meta:
+                meta["best_model"] = "XGBoost"
+            if "decision_threshold" not in meta:
+                meta["decision_threshold"] = DEFAULT_DECISION_THRESHOLD
+            return model, meta
+        except Exception:
+            pass
+
+    return _build_fallback_demo_model()
+
+
+def _score_demo_transaction(
+    model: Any,
+    meta: dict[str, Any],
+    rng: np.random.Generator,
+    is_fraud_injected: bool,
+    tx_index: int,
+    timestamp_utc: datetime,
+) -> dict[str, Any]:
+    """Generate and score a single transaction in Standalone / Cloud Demo Mode."""
+    features_df, amount = _sample_single_tx_features(rng, is_fraud=is_fraud_injected)
+    t0 = time.perf_counter()
+    fraud_prob = float(model.predict_proba(features_df)[0, 1])
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+
+    threshold = float(meta.get("decision_threshold", DEFAULT_DECISION_THRESHOLD))
+    is_fraud = fraud_prob >= threshold
+    return {
+        "transaction_id": f"TX-{tx_index:05d}-{uuid.uuid4().hex[:6].upper()}",
+        "timestamp": timestamp_utc.isoformat(),
+        "amount": round(float(amount), 2),
+        "fraud_probability": round(fraud_prob, 6),
+        "label": "Fraud" if is_fraud else "Safe",
+        "is_fraud": is_fraud,
+        "risk_level": _classify_risk(fraud_prob, threshold),
+        "threshold": threshold,
+        "model_name": str(meta.get("best_model", "XGBoost")),
+        "latency_ms": round(latency_ms, 2),
+        "true_label": 1 if is_fraud_injected else 0,
+    }
+
+
+def fetch_demo_data(limit: int, fraud_rate: float) -> tuple[list[dict], dict[str, Any], str]:
+    """Run live simulated scoring in session state using the saved ML model."""
+    model, meta = load_demo_model()
+    if "demo_rng" not in st.session_state:
+        st.session_state["demo_rng"] = np.random.default_rng()
+    if "demo_txs" not in st.session_state:
+        st.session_state["demo_txs"] = []
+    if "demo_counter" not in st.session_state:
+        st.session_state["demo_counter"] = 0
+
+    rng: np.random.Generator = st.session_state["demo_rng"]
+    txs: list[dict] = st.session_state["demo_txs"]
+
+    # Seed an initial burst on first visit so charts, KPIs & alert banner render immediately
+    if not txs:
+        now = datetime.now(timezone.utc)
+        seed_count = 30
+        guaranteed_fraud_idx = int(rng.integers(seed_count - 12, seed_count - 1))
+        for i in range(seed_count):
+            st.session_state["demo_counter"] += 1
+            inject = (i == guaranteed_fraud_idx) or (rng.random() < fraud_rate)
+            ts = now - timedelta(seconds=(seed_count - i) * 2)
+            txs.append(
+                _score_demo_transaction(
+                    model, meta, rng, inject, st.session_state["demo_counter"], ts
+                )
+            )
+    else:
+        # Score 1 new real-time transaction per auto-refresh tick
+        st.session_state["demo_counter"] += 1
+        inject = bool(rng.random() < fraud_rate)
+        txs.append(
+            _score_demo_transaction(
+                model,
+                meta,
+                rng,
+                inject,
+                st.session_state["demo_counter"],
+                datetime.now(timezone.utc),
+            )
+        )
+        if len(txs) > MAX_LIVE_TRANSACTIONS_BUFFER:
+            del txs[:-MAX_LIVE_TRANSACTIONS_BUFFER]
+
+    recent = txs[-limit:]
+    metrics = _summarize_records(txs)
+    metrics["model_name"] = str(meta.get("best_model", "XGBoost"))
+    metrics["threshold"] = float(meta.get("decision_threshold", DEFAULT_DECISION_THRESHOLD))
+    return recent, metrics, "demo"
+
+
+def fetch_live_data(
+    api_url: str, limit: int, data_mode: str, demo_fraud_rate: float
+) -> tuple[list[dict], dict | None, str]:
+    """Fetch recent transactions from FastAPI, local log, or Standalone Demo Mode."""
+    if data_mode == "Standalone Demo":
+        return fetch_demo_data(limit=limit, fraud_rate=demo_fraud_rate)
+
     base = api_url.rstrip("/")
     try:
-        tx_resp = requests.get(f"{base}/transactions", params={"limit": limit}, timeout=2.5)
-        m_resp = requests.get(f"{base}/metrics", timeout=2.5)
+        tx_resp = requests.get(f"{base}/transactions", params={"limit": limit}, timeout=1.5)
+        m_resp = requests.get(f"{base}/metrics", timeout=1.5)
         if tx_resp.status_code == 200 and m_resp.status_code == 200:
             return tx_resp.json().get("transactions", []), m_resp.json(), "api"
     except requests.RequestException:
         pass
 
-    # Fallback: read directly from disk log so dashboard remains viewable offline
-    records: list[dict] = []
-    if LIVE_LOG_PATH.exists():
-        for line in LIVE_LOG_PATH.read_text(encoding="utf-8").splitlines()[-limit:]:
-            line = line.strip()
-            if line:
-                try:
-                    records.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+    # Fallback: read directly from disk log if present
+    if data_mode == "FastAPI Live":
+        records: list[dict] = []
+        if LIVE_LOG_PATH.exists():
+            for line in LIVE_LOG_PATH.read_text(encoding="utf-8").splitlines()[-limit:]:
+                line = line.strip()
+                if line:
+                    try:
+                        records.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        if not records:
+            return [], None, "offline"
+        return records, _summarize_records(records), "log_fallback"
 
-    if not records:
-        return [], None, "offline"
-
-    total = len(records)
-    fraud_recs = [r for r in records if r.get("is_fraud")]
-    fraud_count = len(fraud_recs)
-    saved = sum(float(r.get("amount", 0.0)) for r in fraud_recs)
-    metrics = {
-        "total_transactions": total,
-        "fraud_count": fraud_count,
-        "safe_count": total - fraud_count,
-        "fraud_rate_pct": round((fraud_count / total) * 100.0, 2),
-        "money_saved": round(saved, 2),
-        "avg_fraud_probability": round(
-            sum(float(r.get("fraud_probability", 0.0)) for r in records) / total, 4
-        ),
-        "avg_latency_ms": round(
-            sum(float(r.get("latency_ms", 0.0)) for r in records) / total, 2
-        ),
-        "latest_fraud": fraud_recs[-1] if fraud_recs else None,
-        "model_name": records[-1].get("model_name", "unknown"),
-        "threshold": float(records[-1].get("threshold", 0.5)),
-    }
-    return records, metrics, "log_fallback"
+    # Auto mode: seamlessly power live interactive cloud demo without a backend server
+    return fetch_demo_data(limit=limit, fraud_rate=demo_fraud_rate)
 
 
 def render_kpi_card(label: str, value: str, subtext: str, accent: str = ACCENT_HEX) -> None:
@@ -338,7 +576,20 @@ def build_probability_distribution_chart(df: pd.DataFrame, threshold: float) -> 
 # --- Sidebar Controls ---
 with st.sidebar:
     st.markdown("### Control Panel")
+    data_mode = st.selectbox(
+        "Data Mode",
+        options=["Auto (API → Cloud Demo)", "FastAPI Live", "Standalone Demo"],
+        index=0,
+        help="Auto connects to FastAPI when available, otherwise runs live in-browser scoring using the saved XGBoost model.",
+    )
     api_url = st.text_input("FastAPI Base URL", value=DEFAULT_API_URL)
+    demo_fraud_pct = st.slider(
+        "Demo fraud injection (%)",
+        min_value=1,
+        max_value=15,
+        value=4,
+        help="Used only in Standalone / Cloud Demo mode.",
+    )
     auto_refresh = st.toggle("Auto-refresh live feed", value=True)
     refresh_sec = st.slider("Refresh interval (seconds)", min_value=1, max_value=10, value=2)
     history_window = st.slider("Max transactions loaded", min_value=50, max_value=1000, value=250, step=50)
@@ -346,29 +597,41 @@ with st.sidebar:
 
     st.divider()
     if st.button("Reset Live Stream", width="stretch"):
-        try:
-            r = requests.post(f"{api_url.rstrip('/')}/reset", timeout=3)
-            if r.status_code == 200:
-                st.success("Stream cleared.")
-            else:
-                st.warning(f"API returned {r.status_code}")
-        except requests.RequestException:
-            if LIVE_LOG_PATH.exists():
-                LIVE_LOG_PATH.write_text("", encoding="utf-8")
-            st.info("Cleared local log file.")
+        st.session_state["demo_txs"] = []
+        st.session_state["demo_counter"] = 0
+        if data_mode != "Standalone Demo":
+            try:
+                r = requests.post(f"{api_url.rstrip('/')}/reset", timeout=2)
+                if r.status_code == 200:
+                    st.success("Stream cleared.")
+                else:
+                    st.warning(f"API returned {r.status_code}")
+            except requests.RequestException:
+                if LIVE_LOG_PATH.exists():
+                    LIVE_LOG_PATH.write_text("", encoding="utf-8")
+                st.success("Demo stream reset.")
+        else:
+            st.success("Demo stream reset.")
 
     st.divider()
     st.caption(
-        "Tip: Run the API and streaming simulator in separate terminals to see "
-        "transactions score in real time (~2% fraud injected)."
+        "Auto mode connects to FastAPI locally and automatically switches to "
+        "live in-browser XGBoost scoring when deployed on Streamlit Cloud."
     )
 
 # --- Header ---
-health = fetch_api_status(api_url)
+health = None if data_mode == "Standalone Demo" else fetch_api_status(api_url)
 if health:
     pill_html = (
         f'<span class="status-pill pill-online">● API Online &bull; '
         f'Model: {health["model_name"]} &bull; Threshold: {health["threshold"]:.2f}</span>'
+    )
+elif data_mode in ("Auto (API → Cloud Demo)", "Standalone Demo"):
+    _demo_model, _demo_meta = load_demo_model()
+    pill_html = (
+        f'<span class="status-pill pill-demo">● Live Cloud Demo &bull; '
+        f'Model: {_demo_meta.get("best_model", "XGBoost")} &bull; '
+        f'Threshold: {float(_demo_meta.get("decision_threshold", DEFAULT_DECISION_THRESHOLD)):.2f}</span>'
     )
 else:
     pill_html = (
@@ -393,7 +656,12 @@ tab_live, tab_models = st.tabs(["Live Monitoring", "Model Performance & EDA"])
 
 def render_live_panel() -> None:
     """Render all live KPIs, alert banner, charts, and transaction table."""
-    records, metrics, source = fetch_live_data(api_url, limit=history_window)
+    records, metrics, source = fetch_live_data(
+        api_url,
+        limit=history_window,
+        data_mode=data_mode,
+        demo_fraud_rate=demo_fraud_pct / 100.0,
+    )
 
     if not records or metrics is None:
         st.info(
@@ -500,7 +768,12 @@ def render_live_panel() -> None:
     styled = display_df.head(50).style.apply(style_transaction_row, axis=1)
     st.dataframe(styled, width="stretch", hide_index=True, height=400)
 
-    source_label = "FastAPI live endpoint" if source == "api" else "local JSONL log (fallback)"
+    source_labels = {
+        "api": "FastAPI live endpoint",
+        "demo": "Standalone / Cloud Live Demo (saved XGBoost model scoring live)",
+        "log_fallback": "local JSONL log (fallback)",
+    }
+    source_label = source_labels.get(source, source)
     st.caption(f"Data source: {source_label} • Showing latest {min(len(display_df), 50)} of {len(display_df)} filtered rows.")
 
 
